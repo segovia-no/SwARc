@@ -1056,10 +1056,13 @@ HLE("d3dx9_35.dll", D3DXCompileShader, 10) {
   std::string errors;
   // A source the original compiler accepts and the translator does not is
   // a translator gap: fatal, with the message (dump the source to see it).
+  const Uint64 t0 = SDL_GetTicksNS();
   if (!hlsl::Compile(text, macros, entry, profile, flags, &prog, &errors))
     FatalF("d3dx9: D3DXCompileShader(%s, %s, %u bytes, flags %X) failed: %s", profile.c_str(),
            entry.c_str(), len, flags, errors.c_str());
   std::vector<uint32_t> fn = TranslatedFunction(prog);
+  gfx::Costs().translate_ns += SDL_GetTicksNS() - t0;
+  gfx::Costs().translations++;
   if (Arg(c, 7)) Wr32(Arg(c, 7), NewXBuffer(fn.data(), uint32_t(fn.size() * 4)));
   if (Arg(c, 8)) Wr32(Arg(c, 8), 0);  // no messages
   if (Arg(c, 9)) Wr32(Arg(c, 9), NewConstantTable(prog, fn[0]));

@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 #include "runtime/hlsl/hlsl.h"
 
@@ -269,6 +270,16 @@ struct Presentation {
 void NotePresentation(const Presentation& p);
 Presentation LastPresentation();
 
+// Where a frame's time went, summed since the last TakeFrameCosts (the
+// <ID>_HITCH report). Nanoseconds and counts.
+struct FrameCosts {
+  uint64_t shader_ns = 0, pipeline_ns = 0, acquire_ns = 0, fence_ns = 0, translate_ns = 0;
+  uint64_t upload_bytes = 0;
+  uint32_t shaders = 0, pipelines = 0, translations = 0;
+};
+FrameCosts& Costs();
+FrameCosts TakeFrameCosts();
+
 // Vertex size in bytes for a D3D7 FVF code.
 uint32_t FvfStride(uint32_t fvf);
 uint32_t PrimitiveCountFromVertices(uint32_t prim_type, uint32_t verts);
@@ -277,6 +288,17 @@ enum class Backend {
   D3D9,  // dxvk-native; only in builds with RECOMP_HAVE_D3D9
   Gpu,   // SDL_GPU
 };
+// Where the SDL_GPU backend keeps translated shaders and the pipelines
+// drawn with them, to build them in the background at the next start
+// instead of in the frame that needs them. Set before CreateDevice; empty
+// (the default) keeps nothing.
+void SetShaderCachePath(const std::string& file);
+const std::string& ShaderCachePath();
+// A file of the game that holds its compiled D3D9 shaders: those it finds
+// are added to the cache in the background, once per version of the file.
+void SetShaderLibrary(const std::string& file);
+const std::string& ShaderLibrary();
+
 // Null if `b` is not in this build or cannot start on this host.
 std::unique_ptr<Device> CreateDevice(Backend b, SDL_Window* window);
 

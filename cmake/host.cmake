@@ -48,6 +48,7 @@ add_library(recomp_gfx SHARED
   src/runtime/gfx/format.cpp
   src/runtime/gfx/device.cpp
   src/runtime/gfx/gpu_device.cpp
+  src/runtime/gfx/shader_cache.cpp
   src/runtime/gfx/shader_compile.cpp)
 target_include_directories(recomp_gfx PUBLIC src)
 target_compile_features(recomp_gfx PUBLIC cxx_std_20)

@@ -3,8 +3,24 @@
 #include "runtime/gfx/device.h"
 
 #include <mutex>
+#include <utility>
 
 namespace recomp::gfx {
+
+FrameCosts& Costs() {
+  thread_local FrameCosts c;  // the render thread's: others do not stall a frame
+  return c;
+}
+
+FrameCosts TakeFrameCosts() { return std::exchange(Costs(), FrameCosts{}); }
+
+namespace {
+std::string g_shader_cache, g_shader_library;
+}  // namespace
+void SetShaderCachePath(const std::string& file) { g_shader_cache = file; }
+const std::string& ShaderCachePath() { return g_shader_cache; }
+void SetShaderLibrary(const std::string& file) { g_shader_library = file; }
+const std::string& ShaderLibrary() { return g_shader_library; }
 
 namespace {
 std::mutex g_present_mu;
