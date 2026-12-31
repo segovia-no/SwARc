@@ -23,18 +23,23 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
+#include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
 
 #include "runtime/gfx/device.h"
+#include "runtime/gfx/shader_cache.h"
 #include "runtime/gfx/shader_compile.h"
 #include "runtime/log.h"
 
@@ -288,6 +293,17 @@ FvfLayout DecodeFvf(uint32_t fvf, uint32_t stride) {
 
 // ---- pipelines
 
+// Adds the scope's duration to a FrameCosts field.
+class CostTimer {
+ public:
+  explicit CostTimer(uint64_t& ns) : ns_(ns), t0_(SDL_GetTicksNS()) {}
+  ~CostTimer() { ns_ += SDL_GetTicksNS() - t0_; }
+
+ private:
+  uint64_t& ns_;
+  uint64_t t0_;
+};
+
 struct PipelineKey {
   uint8_t prim, fill, cull, front;
   uint8_t blend, src, dst, op;
@@ -307,7 +323,7 @@ static_assert(sizeof(PipelineKey) == 36, "no padding: compared and hashed as byt
 // D3D9's separate alpha blend.
 struct ShaderKey {
   PipelineKey k;
-  uint32_t vs, ps;
+  uint32_t vs, ps;  // indices into shader_code_
   uint8_t src_a, dst_a, op_a, pad;
 
   bool operator==(const ShaderKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
@@ -408,18 +424,23 @@ class GpuDevice final : public Device {
     }
 
     InitDefaults();
+    LoadShaderCache();
     std::fprintf(stderr, "gfx: SDL_GPU (%s)\n", SDL_GetGPUDeviceDriver(dev_));
     return true;
   }
 
   ~GpuDevice() override {
     if (!dev_) return;
+    stop_warming_ = true;
+    for (std::thread& t : warmers_) t.join();
     SDL_WaitForGPUIdle(dev_);
     for (const InFlight& f : in_flight_) SDL_ReleaseGPUFence(dev_, f.fence);
     for (auto& [t, rd] : reads_) FinishRead(rd, nullptr, 0, Format::Unknown);
     for (auto& [k, p] : pipelines_) SDL_ReleaseGPUGraphicsPipeline(dev_, p);
-    for (auto& [k, p] : shader_pipelines_) SDL_ReleaseGPUGraphicsPipeline(dev_, p);
-    for (auto& [id, sh] : shaders_) SDL_ReleaseGPUShader(dev_, sh.sh);
+    for (auto& [k, p] : shader_pipelines_)
+      if (p->p) SDL_ReleaseGPUGraphicsPipeline(dev_, p->p);
+    for (auto& code : shader_code_)
+      if (code->sh) SDL_ReleaseGPUShader(dev_, code->sh);
     for (auto& [k, s] : samplers_) SDL_ReleaseGPUSampler(dev_, s);
     for (auto& [id, t] : textures_) SDL_ReleaseGPUTexture(dev_, t.tex);
     for (auto& [id, d] : depths_) SDL_ReleaseGPUTexture(dev_, d.tex);
@@ -1124,6 +1145,8 @@ void r_color0(inout vec4 c) {
 
   ShaderId CreateShader(const hlsl::Program& prog) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
+    CostTimer cost(Costs().shader_ns);
+    Costs().shaders++;
     Shader sh;
     sh.stage = prog.stage;
     sh.inputs = prog.inputs.size();
@@ -1135,33 +1158,22 @@ void r_color0(inout vec4 c) {
       sh.samplers = std::max(sh.samplers, smp.reg + 1);
     }
     bool vertex = prog.stage == hlsl::Stage::Vertex;
-    std::string glsl = "#version 450\n" + Prelude(prog.stage, sh.samplers) + prog.glsl;
-    std::vector<uint32_t> spirv;
-    std::string log;
-    if (!GlslToSpirv(glsl, vertex ? ShaderStage::Vertex : ShaderStage::Fragment, &spirv, &log)) {
-      std::fprintf(stderr, "%s\n", glsl.c_str());
-      FatalF("gfx: compiling a translated shader (source above): %s", log.c_str());
+    const std::string glsl = FullSource(prog);
+    // Some games create the same shader again for every level they load:
+    // each source is translated and compiled once.
+    const uint64_t hash = SourceHash(glsl, vertex);
+    auto known = code_by_hash_.find(hash);
+    sh.code = known != code_by_hash_.end()
+                  ? known->second
+                  : AddCode(hash, vertex, sh.samplers, Translate(glsl, vertex));
+    ShaderCode& code = *shader_code_[sh.code];
+    if (!CompiledShader(code)) {
+      // Cached code this system does not take: once more, from the source.
+      code.source = Translate(glsl, vertex);
+      SDL_GPUShader* made = Compile(code);
+      if (!made) FatalF("gfx: SDL_CreateGPUShader (translated): %s", SDL_GetError());
+      code.sh = made;
     }
-    SDL_GPUShaderCreateInfo si{};
-#if defined(__APPLE__)
-    std::string msl;
-    if (!SpirvToMsl(spirv, &msl, &log)) FatalF("gfx: SPIR-V to MSL: %s", log.c_str());
-    si.code = reinterpret_cast<const Uint8*>(msl.c_str());
-    si.code_size = msl.size();
-    si.entrypoint = "main0";
-    si.format = SDL_GPU_SHADERFORMAT_MSL;
-#else
-    si.code = reinterpret_cast<const Uint8*>(spirv.data());
-    si.code_size = spirv.size() * 4;
-    si.entrypoint = "main";
-    si.format = SDL_GPU_SHADERFORMAT_SPIRV;
-#endif
-    si.stage = vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
-    si.num_samplers = sh.samplers;
-    si.num_storage_buffers = vertex ? 1 : 0;
-    si.num_uniform_buffers = 3;
-    sh.sh = SDL_CreateGPUShader(dev_, &si);
-    if (!sh.sh) FatalF("gfx: SDL_CreateGPUShader (translated): %s", SDL_GetError());
     ShaderId id = next_id_++;
     shaders_[id] = sh;
     return id;
@@ -1171,17 +1183,8 @@ void r_color0(inout vec4 c) {
     std::lock_guard<std::recursive_mutex> l(mu_);
     auto it = shaders_.find(id);
     if (it == shaders_.end()) return;
-    // Recorded draws and cached pipelines may use it.
-    Flush();
-    for (auto p = shader_pipelines_.begin(); p != shader_pipelines_.end();) {
-      if (p->first.vs == id || p->first.ps == id) {
-        SDL_ReleaseGPUGraphicsPipeline(dev_, p->second);
-        p = shader_pipelines_.erase(p);
-      } else {
-        ++p;
-      }
-    }
-    SDL_ReleaseGPUShader(dev_, it->second.sh);
+    // Its code and pipelines stay (shader_code_): recorded draws use them,
+    // and the game may create it again.
     shaders_.erase(it);
   }
 
@@ -1218,8 +1221,8 @@ void r_color0(inout vec4 c) {
       k.cull = rs_[22] == 2 ? SDL_GPU_CULLMODE_FRONT : SDL_GPU_CULLMODE_BACK;
     k.front = SDL_GPU_FRONTFACE_CLOCKWISE;
     for (int i = 1; i < 4; i++) k.mask[i - 1] = i < pass_targets_ ? uint8_t(rs_[189 + i] & 0xF) : 0;
-    sc.key.vs = d.vs;
-    sc.key.ps = d.ps;
+    sc.key.vs = vs.code;
+    sc.key.ps = ps.code;
     if (k.blend && rs_[206]) {  // SEPARATEALPHABLENDENABLE
       sc.key.src_a = uint8_t(BlendFactor(rs_[207], pass_alpha_));
       sc.key.dst_a = uint8_t(BlendFactor(rs_[208], pass_alpha_));
@@ -1401,8 +1404,26 @@ void r_color0(inout vec4 c) {
     SDL_FColor blend_constant{};
     ShaderKey key{};
   };
+  // A translated shader's code, compiled once per process, and a pipeline
+  // drawn with two of them. `once` runs the compilation, on a warming
+  // thread or in the frame that needs it, whichever comes first; a null
+  // result afterwards means it failed.
+  struct ShaderCode {
+    uint64_t hash = 0;
+    bool vertex = false;
+    uint32_t samplers = 0;
+    std::string source;  // MSL, or SPIR-V words
+    std::once_flag once;
+    std::atomic<SDL_GPUShader*> sh{nullptr};
+  };
+  struct ShaderPipe {
+    ShaderKey key{};
+    ShaderCode *vs = nullptr, *ps = nullptr;
+    std::once_flag once;
+    std::atomic<SDL_GPUGraphicsPipeline*> p{nullptr};
+  };
   struct Shader {
-    SDL_GPUShader* sh = nullptr;
+    uint32_t code = 0;  // index into shader_code_
     hlsl::Stage stage = hlsl::Stage::Vertex;
     size_t inputs = 0;
     std::array<hlsl::ParamType, 16> sampler_type{};  // per register; Void if unused
@@ -1659,10 +1680,14 @@ void r_color0(inout vec4 c) {
     if (!f) FatalF("gfx: SDL_SubmitGPUCommandBuffer: %s", SDL_GetError());
     in_flight_.push_back({f, staging});
     in_flight_bytes_ += staging;
-    while (!in_flight_.empty() &&
-           (in_flight_.size() > kMaxInFlight || in_flight_bytes_ > kMaxInFlightBytes ||
-            SDL_QueryGPUFence(dev_, in_flight_.front().fence))) {
-      SDL_WaitForGPUFences(dev_, true, &in_flight_.front().fence, 1);
+    while (!in_flight_.empty()) {
+      // A signalled fence needs no wait: on Metal even that one costs a
+      // trip through the driver, dozens of times a frame.
+      if (!SDL_QueryGPUFence(dev_, in_flight_.front().fence)) {
+        if (in_flight_.size() <= kMaxInFlight && in_flight_bytes_ <= kMaxInFlightBytes) break;
+        CostTimer cost(Costs().fence_ns);
+        SDL_WaitForGPUFences(dev_, true, &in_flight_.front().fence, 1);
+      }
       SDL_ReleaseGPUFence(dev_, in_flight_.front().fence);
       in_flight_bytes_ -= in_flight_.front().staging;
       in_flight_.pop_front();
@@ -1678,6 +1703,7 @@ void r_color0(inout vec4 c) {
     size_t vbytes = verts_.size(), ibytes = indices_.size() * 4;
     size_t ubytes = (upload_bytes_.size() + 15) & ~size_t(15);
     size_t total = ubytes + vbytes + ibytes;
+    Costs().upload_bytes += total;
     if (total) {
       if (!upload_tb_ || upload_tb_cap_ < total) {
         if (upload_tb_) SDL_ReleaseGPUTransferBuffer(dev_, upload_tb_);
@@ -1834,6 +1860,7 @@ void r_color0(inout vec4 c) {
   // Front buffer to the window: scaled to fit with its aspect kept,
   // black around it (FitRect).
   void Show(SDL_GPUCommandBuffer* cmd) {
+    CostTimer cost(Costs().acquire_ns);
     SDL_GPUTexture* sc = nullptr;
     Uint32 sw = 0, sh = 0;
     if (mailbox_emulated_) {
@@ -2177,6 +2204,8 @@ void r_color0(inout vec4 c) {
   SDL_GPUGraphicsPipeline* Pipeline(const PipelineKey& k) {
     auto it = pipelines_.find(k);
     if (it != pipelines_.end()) return it->second;
+    CostTimer cost(Costs().pipeline_ns);
+    Costs().pipelines++;
     SDL_GPUGraphicsPipeline* p = CreatePipeline(k, vs_, fs_, nullptr);
     pipelines_[k] = p;
     return p;
@@ -2186,6 +2215,14 @@ void r_color0(inout vec4 c) {
   // for the colour ones.
   SDL_GPUGraphicsPipeline* CreatePipeline(const PipelineKey& k, SDL_GPUShader* vs,
                                           SDL_GPUShader* fs, const uint8_t* alpha) {
+    SDL_GPUGraphicsPipeline* p = TryCreatePipeline(k, vs, fs, alpha);
+    if (!p) FatalF("gfx: SDL_CreateGPUGraphicsPipeline: %s", SDL_GetError());
+    return p;
+  }
+
+  // Any thread; null on failure.
+  SDL_GPUGraphicsPipeline* TryCreatePipeline(const PipelineKey& k, SDL_GPUShader* vs,
+                                             SDL_GPUShader* fs, const uint8_t* alpha) {
     SDL_GPUColorTargetDescription ctds[4]{};
     for (int i = 0; i < k.targets; i++) {
       SDL_GPUColorTargetDescription& ctd = ctds[i];
@@ -2228,9 +2265,7 @@ void r_color0(inout vec4 c) {
     pi.target_info.num_color_targets = k.targets;
     pi.target_info.has_depth_stencil_target = k.depth_format != SDL_GPU_TEXTUREFORMAT_INVALID;
     pi.target_info.depth_stencil_format = SDL_GPUTextureFormat(k.depth_format);
-    SDL_GPUGraphicsPipeline* p = SDL_CreateGPUGraphicsPipeline(dev_, &pi);
-    if (!p) FatalF("gfx: SDL_CreateGPUGraphicsPipeline: %s", SDL_GetError());
-    return p;
+    return SDL_CreateGPUGraphicsPipeline(dev_, &pi);
   }
 
   SDL_GPUSampler* Sampler(const SamplerKey& k) {
@@ -2490,14 +2525,246 @@ void r_color0(inout vec4 c) {
     sc.ulen[slot] = len;
   }
 
+  // ---- translated shaders
+
+  // GLSL to what SDL_CreateGPUShader takes here. Any thread; false with a
+  // message in *log on failure.
+  static bool TryTranslate(const std::string& glsl, bool vertex, std::string* out,
+                           std::string* log) {
+    std::vector<uint32_t> spirv;
+    if (!GlslToSpirv(glsl, vertex ? ShaderStage::Vertex : ShaderStage::Fragment, &spirv, log))
+      return false;
+#if defined(__APPLE__)
+    return SpirvToMsl(spirv, out, log);
+#else
+    out->assign(reinterpret_cast<const char*>(spirv.data()), spirv.size() * 4);
+    return true;
+#endif
+  }
+
+  static std::string Translate(const std::string& glsl, bool vertex) {
+    std::string out, log;
+    if (!TryTranslate(glsl, vertex, &out, &log)) {
+      std::fprintf(stderr, "%s\n", glsl.c_str());
+      FatalF("gfx: compiling a translated shader (source above): %s", log.c_str());
+    }
+    return out;
+  }
+
+  static uint32_t SamplerCount(const hlsl::Program& prog) {
+    uint32_t n = 0;
+    for (const hlsl::Sampler& smp : prog.samplers) n = std::max(n, smp.reg + 1);
+    return n;
+  }
+
+  // The complete GLSL of a translated shader, and the key of its code.
+  static std::string FullSource(const hlsl::Program& prog) {
+    return "#version 450\n" + Prelude(prog.stage, SamplerCount(prog)) + prog.glsl;
+  }
+  static uint64_t SourceHash(const std::string& glsl, bool vertex) {
+    return Fnv1a(glsl, Fnv1a(vertex ? "v" : "p"));
+  }
+
+  // Caller holds mu_.
+  uint32_t AddCode(uint64_t hash, bool vertex, uint32_t samplers, std::string source) {
+    auto code = std::make_unique<ShaderCode>();
+    code->hash = hash;
+    code->vertex = vertex;
+    code->samplers = samplers;
+    code->source = std::move(source);
+    std::string rec;
+    const uint32_t head[2] = {uint32_t(vertex), samplers};
+    rec.append(reinterpret_cast<const char*>(&hash), sizeof hash);
+    rec.append(reinterpret_cast<const char*>(head), sizeof head);
+    rec += code->source;
+    cache_.Append(ShaderCacheFile::kShader, rec);
+    const uint32_t i = uint32_t(shader_code_.size());
+    code_by_hash_[hash] = i;
+    shader_code_.push_back(std::move(code));
+    return i;
+  }
+
+  // Any thread.
+  SDL_GPUShader* Compile(const ShaderCode& c) {
+    SDL_GPUShaderCreateInfo si{};
+    si.code = reinterpret_cast<const Uint8*>(c.source.data());
+    si.code_size = c.source.size();
+#if defined(__APPLE__)
+    si.entrypoint = "main0";
+    si.format = SDL_GPU_SHADERFORMAT_MSL;
+#else
+    si.entrypoint = "main";
+    si.format = SDL_GPU_SHADERFORMAT_SPIRV;
+#endif
+    si.stage = c.vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
+    si.num_samplers = c.samplers;
+    si.num_storage_buffers = c.vertex ? 1 : 0;
+    si.num_uniform_buffers = 3;
+    return SDL_CreateGPUShader(dev_, &si);
+  }
+
+  SDL_GPUShader* CompiledShader(ShaderCode& c) {
+    if (SDL_GPUShader* sh = c.sh) return sh;
+    std::call_once(c.once, [&] { c.sh = Compile(c); });
+    return c.sh;
+  }
+
+  SDL_GPUGraphicsPipeline* CompiledPipeline(ShaderPipe& e) {
+    if (SDL_GPUGraphicsPipeline* p = e.p) return p;
+    std::call_once(e.once, [&] {
+      SDL_GPUShader *vs = CompiledShader(*e.vs), *ps = CompiledShader(*e.ps);
+      const uint8_t alpha[3] = {e.key.src_a, e.key.dst_a, e.key.op_a};
+      if (vs && ps) e.p = TryCreatePipeline(e.key.k, vs, ps, alpha);
+    });
+    return e.p;
+  }
+
+  ShaderPipe& AddPipeline(const ShaderKey& k) {
+    auto e = std::make_unique<ShaderPipe>();
+    e->key = k;
+    e->vs = shader_code_[k.vs].get();
+    e->ps = shader_code_[k.ps].get();
+    return *(shader_pipelines_[k] = std::move(e));
+  }
+
   SDL_GPUGraphicsPipeline* ShaderPipeline(const ShaderKey& k) {
     auto it = shader_pipelines_.find(k);
-    if (it != shader_pipelines_.end()) return it->second;
-    const uint8_t alpha[3] = {k.src_a, k.dst_a, k.op_a};
-    SDL_GPUGraphicsPipeline* p =
-        CreatePipeline(k.k, shaders_.at(k.vs).sh, shaders_.at(k.ps).sh, alpha);
-    shader_pipelines_[k] = p;
-    return p;
+    const bool known = it != shader_pipelines_.end();
+    if (known)
+      if (SDL_GPUGraphicsPipeline* p = it->second->p) return p;
+    CostTimer cost(Costs().pipeline_ns);
+    Costs().pipelines++;
+    ShaderPipe& e = known ? *it->second : AddPipeline(k);
+    if (!known) {
+      const PipelineRecord r{e.vs->hash, e.ps->hash, k};
+      cache_.Append(ShaderCacheFile::kPipeline, {reinterpret_cast<const char*>(&r), sizeof r});
+    }
+    if (!CompiledPipeline(e)) {
+      const uint8_t alpha[3] = {k.src_a, k.dst_a, k.op_a};
+      e.p = CreatePipeline(k.k, e.vs->sh, e.ps->sh, alpha);
+    }
+    return e.p;
+  }
+
+  // In the cache file: the shaders by hash; the key's vs and ps are this
+  // run's indices and mean nothing in another.
+  struct PipelineRecord {
+    uint64_t vs, ps;
+    ShaderKey key;
+  };
+  static_assert(sizeof(PipelineRecord) == 64, "no padding: stored as bytes");
+
+  // Reads what earlier runs drew with and starts compiling all of it.
+  void LoadShaderCache() {
+    if (ShaderCachePath().empty()) return;
+    const bool ok = cache_.Open(ShaderCachePath(), [&](uint32_t kind, std::string_view d) {
+      if (kind == ShaderCacheFile::kShader && d.size() > 16) {
+        auto c = std::make_unique<ShaderCode>();
+        uint32_t head[2];
+        std::memcpy(&c->hash, d.data(), 8);
+        std::memcpy(head, d.data() + 8, 8);
+        c->vertex = head[0] != 0;
+        c->samplers = head[1];
+        c->source = d.substr(16);
+        if (code_by_hash_.emplace(c->hash, uint32_t(shader_code_.size())).second)
+          shader_code_.push_back(std::move(c));
+      } else if (kind == ShaderCacheFile::kPipeline && d.size() == sizeof(PipelineRecord)) {
+        PipelineRecord r;
+        std::memcpy(&r, d.data(), sizeof r);
+        auto vs = code_by_hash_.find(r.vs), ps = code_by_hash_.find(r.ps);
+        if (vs == code_by_hash_.end() || ps == code_by_hash_.end()) return;
+        r.key.vs = vs->second;
+        r.key.ps = ps->second;
+        if (!shader_pipelines_.count(r.key)) warm_pipes_.push_back(&AddPipeline(r.key));
+      } else if (kind == ShaderCacheFile::kLibrary && d.size() == 8) {
+        std::memcpy(&library_done_, d.data(), 8);
+      }
+    });
+    if (!ok) WarnF("gfx: cannot write the shader cache %s\n", ShaderCachePath().c_str());
+    for (auto& c : shader_code_) warm_code_.push_back(c.get());
+    if (warm_code_.empty() && ShaderLibrary().empty()) return;
+    std::fprintf(stderr, "gfx: warming %zu shaders and %zu pipelines\n", warm_code_.size(),
+                 warm_pipes_.size());
+    const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u);
+    warmers_left_ = n;
+    const uint64_t t0 = SDL_GetTicksNS();
+    for (unsigned i = 0; i < n; i++) warmers_.emplace_back([this, t0] { Warm(t0); });
+  }
+
+  // Pipelines first: they are what a frame waits for, and bring their
+  // shaders. The lists do not change once the threads run.
+  void Warm(uint64_t t0) {
+    for (size_t i; !stop_warming_ && (i = next_warm_++) < warm_pipes_.size() + warm_code_.size();) {
+      if (i < warm_pipes_.size()) CompiledPipeline(*warm_pipes_[i]);
+      else CompiledShader(*warm_code_[i - warm_pipes_.size()]);
+    }
+    std::call_once(library_once_, [&] { ReadLibrary(); });
+    for (size_t i; !stop_warming_ && (i = next_library_++) < library_.size();)
+      AddFromLibrary(library_[i]);
+    if (--warmers_left_ || stop_warming_) return;
+    if (!library_.empty()) {
+      std::lock_guard<std::recursive_mutex> l(mu_);
+      cache_.Append(ShaderCacheFile::kLibrary, {reinterpret_cast<const char*>(&library_hash_), 8});
+    }
+    WarnF("gfx: shaders ready after %.1f s (%zu from the game's library)\n",
+          (SDL_GetTicksNS() - t0) / 1e9, library_.size());
+  }
+
+  // Finds the compiled shaders in ShaderLibrary(), unless the cache already
+  // has that file's: a version token (models 2 and 3), then instructions up
+  // to an END. A false match fails to parse or to translate.
+  void ReadLibrary() {
+    if (ShaderLibrary().empty()) return;
+    std::FILE* f = std::fopen(ShaderLibrary().c_str(), "rb");
+    if (!f) {
+      WarnF("gfx: no shader library %s\n", ShaderLibrary().c_str());
+      return;
+    }
+    std::vector<uint32_t> w;
+    std::fseek(f, 0, SEEK_END);
+    w.resize(size_t(std::max(std::ftell(f), 0L)) / 4);
+    std::rewind(f);
+    w.resize(std::fread(w.data(), 4, w.size(), f));
+    std::fclose(f);
+    library_hash_ = Fnv1a({reinterpret_cast<const char*>(w.data()), w.size() * 4});
+    if (library_hash_ == library_done_) return;
+    std::set<uint64_t> seen;
+    for (size_t at = 0; at < w.size(); at++) {
+      const uint32_t v = w[at];
+      if (v != 0xFFFE0300 && v != 0xFFFF0300 && v != 0xFFFE0200 && v != 0xFFFF0200) continue;
+      size_t i = at + 1;
+      while (i < w.size() && w[i] != 0x0000FFFF) {
+        if ((w[i] & 0xFFFF) == 0xFFFE) i += 1 + ((w[i] >> 16) & 0x7FFF);  // a comment
+        else if (w[i] & 0x80000000) break;  // a parameter where an instruction must be
+        else i += 1 + ((w[i] >> 24) & 0xF);
+      }
+      if (i >= w.size() || w[i] != 0x0000FFFF) continue;
+      std::vector<uint32_t> tokens(w.begin() + long(at), w.begin() + long(i) + 1);
+      if (seen.insert(Fnv1a({reinterpret_cast<const char*>(tokens.data()), tokens.size() * 4})).second)
+        library_.push_back(std::move(tokens));
+      at = i;
+    }
+  }
+
+  void AddFromLibrary(const std::vector<uint32_t>& tokens) {
+    hlsl::Program prog;
+    std::string out, log;
+    if (!hlsl::TranslateBytecode(tokens.data(), tokens.size(), &prog, &log)) return;
+    const bool vertex = prog.stage == hlsl::Stage::Vertex;
+    const std::string glsl = FullSource(prog);
+    const uint64_t hash = SourceHash(glsl, vertex);
+    {
+      std::lock_guard<std::recursive_mutex> l(mu_);
+      if (code_by_hash_.count(hash)) return;
+    }
+    if (!TryTranslate(glsl, vertex, &out, &log)) return;
+    ShaderCode* code;
+    {
+      std::lock_guard<std::recursive_mutex> l(mu_);
+      if (code_by_hash_.count(hash)) return;
+      code = shader_code_[AddCode(hash, vertex, SamplerCount(prog), std::move(out))].get();
+    }
+    CompiledShader(*code);
   }
 
   // D3DSAMPLERSTATETYPE values (index 1-13; null: D3D9's defaults).
@@ -2597,7 +2864,7 @@ void r_color0(inout vec4 c) {
   // Every render-target switch submits; games switching targets dozens of
   // times a frame (shadow maps, post effects) would otherwise wait for the
   // GPU within the frame. Enough for a couple of frames of submissions.
-  static constexpr size_t kMaxInFlight = 64;
+  static constexpr size_t kMaxInFlight = 128;
   struct InFlight {
     SDL_GPUFence* fence;
     size_t staging;  // upload transfer buffer bytes it may hold
@@ -2610,7 +2877,21 @@ void r_color0(inout vec4 c) {
   uint32_t next_read_ = 1;
   uint32_t upload_tb_cap_ = 0, download_tb_cap_ = 0;
   std::unordered_map<PipelineKey, SDL_GPUGraphicsPipeline*, BytesHash<PipelineKey>> pipelines_;
-  std::unordered_map<ShaderKey, SDL_GPUGraphicsPipeline*, BytesHash<ShaderKey>> shader_pipelines_;
+  std::unordered_map<ShaderKey, std::unique_ptr<ShaderPipe>, BytesHash<ShaderKey>>
+      shader_pipelines_;
+  std::vector<std::unique_ptr<ShaderCode>> shader_code_;
+  std::unordered_map<uint64_t, uint32_t> code_by_hash_;
+  ShaderCacheFile cache_;
+  std::vector<ShaderCode*> warm_code_;
+  std::vector<ShaderPipe*> warm_pipes_;
+  std::vector<std::thread> warmers_;
+  std::atomic<size_t> next_warm_{0};
+  std::atomic<unsigned> warmers_left_{0};
+  std::vector<std::vector<uint32_t>> library_;  // the game's shaders, if not cached yet
+  std::once_flag library_once_;
+  std::atomic<size_t> next_library_{0};
+  uint64_t library_hash_ = 0, library_done_ = 0;
+  std::atomic<bool> stop_warming_{false};
   std::map<ShaderId, Shader> shaders_;
   std::vector<ShaderCmd> shader_cmds_;
   std::vector<uint8_t> ubytes_;  // shader draws' uniform blocks

@@ -32,6 +32,14 @@ target_compile_features(gl_draw_test PRIVATE cxx_std_20)
 target_compile_options(gl_draw_test PRIVATE -O2)
 add_test(NAME gl_draw COMMAND gl_draw_test)
 
+# shader_cache_test: the shader cache's file, whole, cut off and damaged;
+# portable.
+add_executable(shader_cache_test shader_cache_test.cpp
+               ${PROJECT_SOURCE_DIR}/src/runtime/gfx/shader_cache.cpp)
+target_include_directories(shader_cache_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(shader_cache_test PRIVATE cxx_std_20)
+add_test(NAME shader_cache COMMAND shader_cache_test)
+
 # pacing_test: FramePacer's rate and that it waits without spinning;
 # portable. Timing-sensitive, so it runs alone.
 add_executable(pacing_test pacing_test.cpp

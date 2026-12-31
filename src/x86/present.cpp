@@ -56,13 +56,17 @@ void PresentFrame(gfx::Device& dev, int w, int h) {
     return e ? std::atof(e) : 0.0;
   }();
   if (hitch_ms > 0) {
+    const gfx::FrameCosts k = gfx::TakeFrameCosts();
     static Uint64 last = 0, start = 0;
     Uint64 now = SDL_GetTicksNS();
     if (!start) start = now;
     double dt = last ? (now - last) / 1e6 : 0;
     if (dt > hitch_ms)
-      WarnF("hitch: frame %d took %.1f ms (t=%.2f s)\n", frame, dt,
-            (now - start) / 1e9);
+      WarnF("hitch: frame %d took %.1f ms (t=%.2f s): %u HLSL %.1f, %u shaders %.1f, "
+            "%u pipelines %.1f, display wait %.1f, GPU wait %.1f ms, %.1f MB uploaded\n",
+            frame, dt, (now - start) / 1e9, k.translations, k.translate_ns / 1e6, k.shaders,
+            k.shader_ns / 1e6, k.pipelines, k.pipeline_ns / 1e6, k.acquire_ns / 1e6,
+            k.fence_ns / 1e6, k.upload_bytes / 1e6);
     last = now;
   }
   // <ID>_FPS_REPORT=s: every s seconds, the frame rate and the spread of
@@ -123,6 +127,12 @@ uint64_t GfxWindowFlags() {
 }
 
 std::unique_ptr<gfx::Device> CreateGfxDevice(SDL_Window* w) {
+  // <ID>_SHADER_CACHE=0: neither read nor write the shader cache.
+  const char* cache = Env("SHADER_CACHE");
+  if (!cache || *cache != '0') {
+    MakeDirs(DataDir());
+    gfx::SetShaderCachePath(DataDir() + "/shader-cache.bin");
+  }
   std::unique_ptr<gfx::Device> d = gfx::CreateDevice(GfxBackend(), w);
   if (!d) FatalF("cannot create the graphics device");
   return d;
